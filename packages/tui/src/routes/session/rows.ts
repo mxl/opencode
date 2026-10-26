@@ -4,6 +4,9 @@ import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
 import { useData } from "../../context/data"
 import { useClient } from "../../context/client"
+import { abort } from "@opencode/util/abort"
+import { retrySessionSync } from "../../util/session-sync"
+import { errorMessage } from "../../util/error"
 import {
   append,
   completePrevious,
@@ -49,6 +52,7 @@ export function createSessionRows(
   onSynced?: (sessionID: string) => void,
   beforePublish?: () => void,
   onRebuilt?: (delta: number) => void,
+  onError?: (message: string) => void,
 ) {
   const data = useData()
   const client = useClient()
@@ -131,24 +135,30 @@ export function createSessionRows(
   createEffect(
     on([sessionID, () => client.connection.status()], ([id, status]) => {
       if (status !== "connected") return
+      const controller = new AbortController()
+      onCleanup(() => abort(controller))
       rebuild()
       void data.session.pending.sync(id).catch(() => undefined)
-      void data.session.message
-        .sync(id)
-        .then(async () => {
-          if (sessionID() !== id) return
-          rebuild()
-          // Restoration waits for complete boundary groups so saved group IDs resolve.
-          await completeGroupBoundary({
-            rows,
-            messages: () => data.session.message.list(id).length,
-            more: () => data.session.message.more(id),
-            loadMore: () => data.session.message.loadMore(id, { beforePublish }),
-            active: () => sessionID() === id,
-          }).catch(() => undefined)
-          if (sessionID() === id) onSynced?.(id)
+      void retrySessionSync(async () => {
+        await data.session.message.sync(id)
+        if (controller.signal.aborted) return
+        rebuild()
+        // Restoration waits for complete boundary groups so saved group IDs resolve.
+        await completeGroupBoundary({
+          rows,
+          messages: () => data.session.message.list(id).length,
+          more: () => data.session.message.more(id),
+          loadMore: () => data.session.message.loadMore(id, { beforePublish }),
+          active: () => !controller.signal.aborted && sessionID() === id,
         })
-        .catch(() => undefined)
+      }, controller.signal)
+        .then(() => {
+          if (!controller.signal.aborted) onSynced?.(id)
+        })
+        .catch((error) => {
+          if (controller.signal.aborted) return
+          onError?.(errorMessage(error))
+        })
     }),
   )
 
