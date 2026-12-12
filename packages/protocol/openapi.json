@@ -21858,6 +21858,17 @@
                   }
                 ]
               },
+              "goal_idle_timeout": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "boolean",
+                    "enum": [false]
+                  }
+                ]
+              },
               "machine_relays": {
                 "anyOf": [
                   {

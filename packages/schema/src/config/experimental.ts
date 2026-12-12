@@ -74,6 +74,12 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         'How long a location can go without session activity before its services are unloaded. Running sessions and background jobs keep a location loaded. Set to false to never unload (default: "60 minutes")',
     }),
+  goal_idle_timeout: Schema.Union([Schema.DurationFromString, Schema.Literal(false)])
+    .pipe(optional)
+    .annotate({
+      description:
+        'How long an active goal can wait on background work without any session activity before it pauses. Set to false to never pause a waiting goal (default: "30 minutes")',
+    }),
   machine_relays: Schema.Union([Schema.Array(Machine.RelayUrl), Schema.Literal(false)])
     .pipe(optional)
     .annotate({
