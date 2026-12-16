@@ -656,6 +656,20 @@ describe("ConfigNormalize", () => {
     }
   })
 
+  test("normalizes the goal_idle_timeout setting", () => {
+    expect(normalized({ experimental: { goal_idle_timeout: "45 minutes" } }).encoded.experimental).toEqual({
+      goal_idle_timeout: "2700000 millis",
+    })
+    expect(normalized({ experimental: { goal_idle_timeout: false } }).encoded.experimental).toEqual({
+      goal_idle_timeout: false,
+    })
+    const result = normalized({ experimental: { goal_idle_timeout: 30 } })
+    expect(result.encoded.experimental).toBeUndefined()
+    expect(result.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["invalid", ["experimental", "goal_idle_timeout"]],
+    ])
+  })
+
   test("normalizes flag booleans and keeps automations at the top level", () => {
     const result = normalized({
       automations: false,

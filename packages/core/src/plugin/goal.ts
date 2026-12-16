@@ -3,9 +3,13 @@ export * as GoalPlugin from "./goal.js"
 import { AIError, Message } from "@opencode/ai/effect"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionIdleBackground } from "@opencode/plugin/effect/session"
+import type { Document, Entry } from "@opencode/schema/config"
+import type { Event } from "@opencode/schema/event"
 import { Goal } from "@opencode/schema/goal"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
-import { Cause, Clock, DateTime, Duration, Effect, FiberMap, Option, Schema, Stream } from "effect"
+import { Cause, Clock, DateTime, Duration, Effect, FiberMap, Option, Queue, Schema, Stream } from "effect"
+import { Bus } from "../bus.js"
+import { Config } from "../config.js"
 import { Database } from "../database/database.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { KV } from "../kv.js"
@@ -14,6 +18,7 @@ import { SessionContext } from "../session/context.js"
 import { SessionHistory } from "../session/history.js"
 import { SessionInbox } from "../session/inbox.js"
 import type { SessionMessage } from "../session/message.js"
+import type { SessionEvent } from "../session/event.js"
 import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
 import KICKOFF from "./goal/kickoff.txt"
@@ -22,7 +27,10 @@ import REMINDER from "./goal/reminder.txt"
 export const MAX_OBJECTIVE = 4_000
 export const MAX_ROUNDS = 50
 export const MAX_STALLS = 3
-/** How long an active goal may sit idle, waiting on background work that never reports, before it pauses. */
+/**
+ * Default of `experimental.goal_idle_timeout`: how long an active goal may sit idle, waiting on background work that
+ * never reports, before it pauses.
+ */
 export const WAIT_LIMIT = Duration.minutes(30)
 // Identifies this server process. A goal armed by an earlier process comes back paused instead of resuming on its own.
 // Created on first use: Workers forbid random values while a module loads.
@@ -35,6 +43,28 @@ type State = Goal.State
 const decodeState = Schema.decodeUnknownOption(Goal.State)
 // Storage key prefix of a Session's goal. Plugin storage is the plugin's own, so children and forks start without one.
 const PREFIX = "session:"
+// Storage key prefix of a goal wait. Waits outlive a Location instance so a move or a reload can hand them over.
+const WAIT_PREFIX = "wait:"
+
+/** The wait a goal Session is currently in. Replacing this object invalidates every timer armed for the old one. */
+interface Wait {
+  readonly goalID: string
+  readonly since: number
+}
+
+interface Command {
+  readonly type: "expire"
+  readonly sessionID: Session.ID
+  readonly wait: Wait
+  readonly goal: State
+  readonly duration: Duration.Duration
+}
+const WaitRecord = Schema.Struct({
+  goalID: Schema.String,
+  since: Schema.Number,
+  boot: Schema.String,
+})
+const decodeWait = Schema.decodeUnknownOption(WaitRecord)
 
 const Verdict = Schema.Struct({
   verdict: Schema.Literals(["done", "continue", "blocked", "paused", "wait"]),
@@ -298,95 +328,280 @@ export const Plugin = define({
     )
 
     // An active goal only sits idle while it waits on background work, whose notice wakes the Session. If nothing has
-    // run in the Session or below it for WAIT_LIMIT (a hung subagent, a shell that never exits, a missed wake), pause
-    // instead of staying active.
-    const timers = yield* FiberMap.make<string>()
-    const watch = (sessionID: Session.ID) =>
-      snapshot(sessionID).pipe(
-        Effect.flatMap((goal) =>
-          goal?.status !== "active"
-            ? Effect.void
-            : FiberMap.run(
-                timers,
-                sessionID,
-                Effect.sleep(WAIT_LIMIT).pipe(
-                  Effect.andThen(
-                    settle(
-                      sessionID,
-                      goal,
-                      "paused",
-                      `Nothing ran for ${Duration.toMinutes(WAIT_LIMIT)} minutes while the goal waited on background work`,
-                    ),
-                  ),
-                  Effect.catchCause((cause) =>
-                    Effect.logWarning("failed to pause a waiting goal", { sessionID, cause }),
-                  ),
-                ),
-              ).pipe(Effect.asVoid),
+    // run in the Session or below it for `experimental.goal_idle_timeout` (default WAIT_LIMIT), pause instead of
+    // staying active. `false` keeps waiting goals active.
+    const config = yield* Config.Service
+    const inbox = yield* SessionInbox.Service
+    const timers = yield* FiberMap.make<Session.ID>()
+    // One wait per goal Session, tagged with the goal's identity so a replaced goal starts over. It is kept while no
+    // timer is armed (a `false` limit) so a later reload counts from the last real activity, and persisted so a
+    // Location recreation or a Session move can hand it on. The single work stream below serializes every mutation;
+    // timers only enqueue a command.
+    const waits = new Map<Session.ID, Wait>()
+    const commands = yield* Queue.unbounded<Command>()
+    const limit = () =>
+      Effect.map(config.entries(), (entries) => configuredWaitLimit(entries) ?? WAIT_LIMIT).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("failed to read the goal idle timeout", { cause }).pipe(Effect.as(WAIT_LIMIT)),
         ),
       )
+    const sessionAt = (sessionID: Session.ID) => ctx.session.get({ sessionID }).pipe(Effect.option)
+    const here = (ref: { readonly directory: string; readonly workspaceID?: string | undefined }) =>
+      ref.directory === ctx.location.directory && ref.workspaceID === ctx.location.workspaceID
+    const persist = (sessionID: Session.ID, wait: Wait) =>
+      ctx.storage.set(WAIT_PREFIX + sessionID, { goalID: wait.goalID, since: wait.since, boot: boot() })
+    // Drop only this Location's timer and wait. The persisted wait stays for the Location that owns the Session now.
+    const forget = (sessionID: Session.ID) =>
+      Effect.sync(() => void waits.delete(sessionID)).pipe(Effect.andThen(FiberMap.remove(timers, sessionID)))
+    const unwatch = (sessionID: Session.ID) =>
+      forget(sessionID).pipe(Effect.andThen(ctx.storage.remove(WAIT_PREFIX + sessionID)))
 
-    // A subagent's executions carry its own Session ID, so a step anywhere below a waiting goal restarts its timer.
-    // Otherwise a healthy subagent working past WAIT_LIMIT would pause the goal it works for.
-    const touch = Effect.fn("GoalPlugin.touch")(function* (sessionID: Session.ID) {
-      if ((yield* FiberMap.size(timers)) === 0) return
-      let current = (yield* ctx.session.get({ sessionID })).parentID
+    // Arm one wait generation. `goal` is the snapshot the pause is decided on, so the revision check in `expire` still
+    // rejects a goal that was resumed, paused, or replaced after this snapshot. Checking the generation identity keeps
+    // a timer that comes due while the work stream replaces its wait from pausing the newer one.
+    const arm = Effect.fn("GoalPlugin.arm")(function* (sessionID: Session.ID, goal: State, wait: Wait) {
+      if (waits.get(sessionID) !== wait) return
+      const duration = yield* limit()
+      if (waits.get(sessionID) !== wait) return
+      if (duration === false) return yield* FiberMap.remove(timers, sessionID)
+      const now = yield* Clock.currentTimeMillis
+      if (waits.get(sessionID) !== wait) return
+      const remaining = wait.since + Duration.toMillis(duration) - now
+      const command = { type: "expire" as const, sessionID, wait, goal, duration }
+      // A shortened limit whose deadline already passed pauses right away instead of waiting another round.
+      if (remaining <= 0) {
+        yield* FiberMap.remove(timers, sessionID)
+        return yield* Queue.offer(commands, command)
+      }
+      yield* FiberMap.run(
+        timers,
+        sessionID,
+        Effect.sleep(remaining).pipe(Effect.andThen(Queue.offer(commands, command))),
+      ).pipe(Effect.asVoid)
+    })
+
+    // The Session stopped running with an active goal, so its wait starts now even if an older wait is still recorded.
+    const start = Effect.fn("GoalPlugin.start")(function* (sessionID: Session.ID) {
+      const session = yield* sessionAt(sessionID)
+      if (Option.isNone(session) || !here(session.value.location)) return yield* forget(sessionID)
+      const goal = yield* snapshot(sessionID)
+      if (goal?.status !== "active") return yield* unwatch(sessionID)
+      const wait = { goalID: goal.id, since: yield* Clock.currentTimeMillis }
+      waits.set(sessionID, wait)
+      yield* persist(sessionID, wait)
+      yield* arm(sessionID, goal, wait)
+    })
+
+    // A step anywhere in a waiting goal's Session tree restarts the count from now, even when no timer is armed, so a
+    // limit raised or restored from `false` counts from the last real step instead of from its reload. A subagent's
+    // executions carry its own Session ID, which is why this walks up rather than looking only at the event Session.
+    const note = Effect.fn("GoalPlugin.note")(function* (sessionID: Session.ID) {
+      if (waits.size === 0) return
+      const session = yield* sessionAt(sessionID)
+      // A Session that moved away leaves its wait to the Location that owns it now.
+      if (Option.isNone(session) || !here(session.value.location)) return
+      const now = yield* Clock.currentTimeMillis
+      let current: Session.ID | undefined = sessionID
       while (current !== undefined) {
-        if (yield* FiberMap.has(timers, current)) return yield* watch(current)
+        const wait = waits.get(current)
+        if (wait !== undefined) {
+          const next = { goalID: wait.goalID, since: now }
+          waits.set(current, next)
+          yield* persist(current, next)
+          // Always re-arm: a timer that already queued its expiry has left the map, and activity still wins over it.
+          const goal = yield* snapshot(current)
+          if (goal?.status === "active" && goal.id === wait.goalID) yield* arm(current, goal, next)
+          else yield* unwatch(current)
+        }
         current = (yield* ctx.session.get({ sessionID: current })).parentID
       }
     })
 
-    yield* ctx.event
-      .subscribe({
-        types: [
-          "session.execution.started",
-          "session.execution.succeeded",
-          "session.execution.interrupted",
-          "session.execution.failed",
-          "session.step.started",
-          "session.step.ended",
-          "session.inbox.cancelled",
-          "session.revert.committed",
-          "session.deleted",
-        ],
-      })
-      .pipe(
-        Stream.runForEach((event) => {
-          const sessionID = event.data.sessionID
-          if (event.type === "session.deleted")
-            return FiberMap.remove(timers, sessionID).pipe(Effect.andThen(ctx.storage.remove(PREFIX + sessionID)))
-          if (event.type === "session.revert.committed" || event.type === "session.inbox.cancelled")
-            return Effect.gen(function* () {
-              const goal = yield* snapshot(sessionID)
-              if (!goal || (yield* pending(sessionID, goal.id))) return
-              // Cancelling a continuation or reverting only later work leaves the kickoff in history.
-              if ((yield* round(sessionID, goal.id)).found) return
-              if (yield* replace(sessionID, goal, undefined)) yield* FiberMap.remove(timers, sessionID)
-            }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to reconcile goal", { sessionID, cause })))
-          if (event.type === "session.step.started" || event.type === "session.step.ended")
-            return touch(sessionID).pipe(
-              Effect.catchCause((cause) => Effect.logWarning("failed to note goal activity", { sessionID, cause })),
-            )
-          if (event.type === "session.execution.started") return FiberMap.remove(timers, sessionID)
-          if (event.type === "session.execution.succeeded")
-            return watch(sessionID).pipe(
-              Effect.catchCause((cause) => Effect.logWarning("failed to watch a waiting goal", { sessionID, cause })),
-            )
-          // Shutdown keeps the goal active; the next process sees the boot change and pauses it.
-          if (event.type === "session.execution.interrupted" && event.data.reason !== "user") return Effect.void
-          const reason =
-            event.type === "session.execution.failed"
-              ? `The session failed: ${event.data.error.message}`
-              : "Stopped by the user"
-          return pauseActive(event.data.sessionID, reason).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("failed to pause goal", { sessionID: event.data.sessionID, cause }),
-            ),
-          )
-        }),
-        Effect.forkScoped({ startImmediately: true }),
+    // The Session moved. Both Locations receive the event, so each uses the Session's actual owner: the destination
+    // adopts the persisted wait and counts its last activity against its own project limit, while the source drops its
+    // timer. No old deadline survives the move.
+    const adopt = Effect.fn("GoalPlugin.adopt")(function* (sessionID: Session.ID) {
+      const session = yield* sessionAt(sessionID)
+      if (Option.isNone(session) || !here(session.value.location)) return yield* forget(sessionID)
+      if (waits.has(sessionID)) return
+      const stored = Option.getOrUndefined(decodeWait(yield* ctx.storage.get(WAIT_PREFIX + sessionID)))
+      if (!stored) return
+      if (stored.boot !== boot()) return yield* ctx.storage.remove(WAIT_PREFIX + sessionID)
+      const goal = yield* snapshot(sessionID)
+      if (goal?.status !== "active" || goal.id !== stored.goalID)
+        return yield* ctx.storage.remove(WAIT_PREFIX + sessionID)
+      const wait = { goalID: stored.goalID, since: stored.since }
+      waits.set(sessionID, wait)
+      yield* arm(sessionID, goal, wait)
+    })
+
+    // Take the goal lock first, as commands do before synthetic admission takes the inbox lock. The owner check and
+    // conditional write also hold the per-Session lock used by SessionMove, so a move cannot land between them.
+    const expire = Effect.fn("GoalPlugin.expire")(function* (command: Command) {
+      yield* locks.withLock(command.sessionID)(
+        inbox.serialized(
+          command.sessionID,
+          Effect.gen(function* () {
+            if (waits.get(command.sessionID) !== command.wait) return
+            const session = yield* sessionAt(command.sessionID)
+            if (Option.isNone(session) || !here(session.value.location)) return yield* forget(command.sessionID)
+            if (!sameRevision(yield* read(command.sessionID), command.goal)) return
+            yield* write(command.sessionID, {
+              ...command.goal,
+              status: "paused",
+              reason: waitReason(command.duration),
+              updatedAt: yield* updatedAt(command.goal),
+            })
+            waits.delete(command.sessionID)
+            yield* FiberMap.remove(timers, command.sessionID)
+            yield* ctx.storage.remove(WAIT_PREFIX + command.sessionID)
+          }),
+        ),
       )
+    })
+
+    // The configured limit changed. Replace every wait generation synchronously first, so a timer already due cannot
+    // pause a goal against the limit that just changed while the reads below are in flight. Then re-read each goal and
+    // arm only the generations that still exist; a paused, cleared, or replaced goal is dropped, never resumed.
+    const reload = Effect.fn("GoalPlugin.reload")(function* () {
+      const stale = [...waits]
+      const next = new Map<Session.ID, Wait>()
+      yield* Effect.sync(() => {
+        for (const [sessionID, wait] of stale) {
+          const generation = { goalID: wait.goalID, since: wait.since }
+          waits.set(sessionID, generation)
+          next.set(sessionID, generation)
+        }
+      })
+      yield* Effect.forEach(stale, ([sessionID]) => FiberMap.remove(timers, sessionID), { discard: true })
+      yield* Effect.forEach(
+        [...next],
+        ([sessionID, wait]) =>
+          Effect.gen(function* () {
+            if (waits.get(sessionID) !== wait) return
+            const session = yield* sessionAt(sessionID)
+            if (Option.isNone(session) || !here(session.value.location)) return yield* forget(sessionID)
+            const goal = yield* snapshot(sessionID)
+            if (goal?.status !== "active" || goal.id !== wait.goalID) return yield* unwatch(sessionID)
+            yield* arm(sessionID, goal, wait)
+          }).pipe(
+            Effect.catchCause((cause) => Effect.logWarning("failed to reload a waiting goal", { sessionID, cause })),
+          ),
+        { discard: true },
+      )
+    })
+
+    // A wait left by a same-boot Location recreation (`/reload`, eviction) is recovered inside the work stream, so it
+    // cannot race an execution start, a new wait, or a move. A miss is not evidence about another Location: only a
+    // confirmed same-Location, same-generation wait is adopted, and an earlier process's wait is discarded.
+    const recover = Effect.fn("GoalPlugin.recover")(function* () {
+      const stored = yield* KV.scanAll(ctx.storage, WAIT_PREFIX, 100)
+      yield* Effect.forEach(
+        stored,
+        (entry) =>
+          Effect.gen(function* () {
+            const sessionID = Session.ID.make(entry.key.slice(WAIT_PREFIX.length))
+            const wait = Option.getOrUndefined(decodeWait(entry.value))
+            if (!wait || wait.boot !== boot()) return yield* ctx.storage.remove(entry.key)
+            if (waits.has(sessionID)) return
+            const session = yield* sessionAt(sessionID)
+            // The boot sweep below owns Sessions that no longer exist.
+            if (Option.isNone(session) || !here(session.value.location)) return
+            const goal = yield* snapshot(sessionID)
+            if (goal?.status !== "active" || goal.boot !== boot() || goal.id !== wait.goalID)
+              return yield* ctx.storage.remove(entry.key)
+            const recovered = { goalID: wait.goalID, since: wait.since }
+            waits.set(sessionID, recovered)
+            yield* arm(sessionID, goal, recovered)
+          }),
+        { discard: true },
+      )
+    })
+
+    // Register a buffering subscription before the recovery snapshot: any event published after this line is queued,
+    // and anything earlier is already reflected in the snapshot. Bus.subscribe is lazy, so it cannot prove a
+    // subscription exists before the snapshot; `listen` registers synchronously and we do the Location filter here.
+    const bus = yield* Bus.Service
+    const watched = new Set([
+      "config.updated",
+      "session.execution.started",
+      "session.execution.succeeded",
+      "session.execution.interrupted",
+      "session.execution.failed",
+      "session.step.started",
+      "session.step.ended",
+      "session.deleted",
+      "session.inbox.cancelled",
+      "session.revert.committed",
+      "session.moved",
+    ])
+    const belongs = (ref: { readonly directory: string; readonly workspaceID?: string | undefined }) =>
+      ref.directory === ctx.location.directory && ref.workspaceID === ctx.location.workspaceID
+    const events = yield* Queue.unbounded<SessionEvent.Event | { readonly type: "config.updated" }>()
+    const select = (event: Event.Payload): SessionEvent.Event | { readonly type: "config.updated" } | undefined => {
+      if (event.type === "config.updated")
+        return !event.location || belongs(event.location) ? { type: "config.updated" } : undefined
+      if (!watched.has(event.type)) return undefined
+      const session = event as unknown as SessionEvent.Event
+      if (session.type === "session.moved")
+        return !session.location || belongs(session.location) || belongs(session.data.location) ? session : undefined
+      return session.location && !belongs(session.location) ? undefined : session
+    }
+    const unsubscribe = yield* bus.listen((event) => {
+      const selected = select(event)
+      return selected ? Queue.offer(events, selected) : Effect.void
+    })
+    yield* Effect.addFinalizer(() => unsubscribe)
+    // Now that the subscription is established, recover persisted waits. Events that arrive meanwhile stay queued and
+    // are processed by the work stream below, so a move is either in the snapshot or in the queue.
+    yield* recover().pipe(Effect.catchCause((cause) => Effect.logWarning("failed to recover waiting goals", { cause })))
+    const guard = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) => Effect.logWarning("goal watchdog failed", { cause }),
+        ),
+      )
+    yield* Stream.merge(
+      Stream.fromQueue(events).pipe(Stream.map((event) => ({ _tag: "event" as const, event }))),
+      Stream.fromQueue(commands).pipe(Stream.map((command) => ({ _tag: "command" as const, command }))),
+    ).pipe(
+      Stream.runForEach((item) =>
+        guard(
+          item._tag === "command"
+            ? expire(item.command)
+            : Effect.gen(function* () {
+                const event = item.event
+                // Config changes share this stream so a reload never interleaves with activity or execution updates.
+                if (event.type === "config.updated") return yield* reload()
+                const sessionID = event.data.sessionID
+                if (event.type === "session.deleted")
+                  return yield* unwatch(sessionID).pipe(Effect.andThen(ctx.storage.remove(PREFIX + sessionID)))
+                if (event.type === "session.moved") return yield* adopt(sessionID)
+                if (event.type === "session.revert.committed" || event.type === "session.inbox.cancelled") {
+                  const goal = yield* snapshot(sessionID)
+                  if (!goal || (yield* pending(sessionID, goal.id))) return
+                  if ((yield* round(sessionID, goal.id)).found) return
+                  if (yield* replace(sessionID, goal, undefined)) yield* unwatch(sessionID)
+                  return
+                }
+                // A step anywhere below a waiting goal is activity for it, even while no timer is armed.
+                if (event.type === "session.step.started" || event.type === "session.step.ended")
+                  return yield* note(sessionID)
+                if (event.type === "session.execution.started") return yield* unwatch(sessionID)
+                if (event.type === "session.execution.succeeded") return yield* start(sessionID)
+                // Shutdown keeps the goal active; the next process sees the boot change and pauses it.
+                if (event.type === "session.execution.interrupted" && event.data.reason !== "user") return
+                const reason =
+                  event.type === "session.execution.failed"
+                    ? `The session failed: ${event.data.error.message}`
+                    : "Stopped by the user"
+                yield* pauseActive(sessionID, reason)
+              }),
+        ),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
 
     // A goal an earlier process left active would show as running while nothing drives it, unless something wakes the
     // Session, so pause those now; the boot check in the hook covers any that wake first. Goals of Sessions deleted
@@ -398,10 +613,13 @@ export const Plugin = define({
         stored,
         (entry) =>
           Effect.gen(function* () {
-            const session = yield* ctx.session
-              .get({ sessionID: Session.ID.make(entry.key.slice(PREFIX.length)) })
-              .pipe(Effect.option)
-            if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
+            const sessionID = Session.ID.make(entry.key.slice(PREFIX.length))
+            const session = yield* ctx.session.get({ sessionID }).pipe(Effect.option)
+            if (Option.isNone(session)) {
+              // Both keys are ours and the Session is gone; recovery leaves missing Sessions to this sweep.
+              yield* ctx.storage.remove(WAIT_PREFIX + sessionID)
+              return yield* ctx.storage.remove(entry.key)
+            }
             const goal = Option.getOrUndefined(decodeState(entry.value))
             if (goal?.status !== "active" || goal.boot === boot()) return
             yield* settle(session.value.id, goal, "paused", "The server restarted while the goal was active")
@@ -427,6 +645,7 @@ export const Plugin = define({
             if (control === "pause") {
               if (goal?.status !== "active") return yield* Effect.fail(new Error("No active goal to pause."))
               // The user's command wins over the loop, so it writes without the loop's guard.
+              yield* unwatch(input.sessionID)
               return yield* write(input.sessionID, {
                 ...goal,
                 status: "paused",
@@ -446,6 +665,7 @@ export const Plugin = define({
                 boot: boot(),
                 updatedAt: yield* updatedAt(goal),
               }
+              yield* unwatch(input.sessionID)
               yield* ctx.session.synthetic({
                 delivery: input.delivery,
                 sessionID: input.sessionID,
@@ -456,6 +676,7 @@ export const Plugin = define({
             }
             if (control === "clear") {
               if (!goal) return yield* Effect.fail(new Error("No goal is set."))
+              yield* unwatch(input.sessionID)
               return yield* write(input.sessionID, undefined)
             }
 
@@ -472,6 +693,7 @@ export const Plugin = define({
               boot: boot(),
               updatedAt: yield* Clock.currentTimeMillis,
             }
+            yield* unwatch(input.sessionID)
             const session = yield* ctx.session.get({ sessionID: input.sessionID })
             // Titles come from the first user message, and a notice kickoff is not one, so name the Session here.
             if (
@@ -513,6 +735,23 @@ function excerpts(texts: string[]) {
   if (!texts.length) return
   const side = Math.max(1, Math.floor(2000 / texts.length))
   return texts.map((text) => (text.length > side * 2 ? `${text.slice(0, side)}…${text.slice(-side)}` : text))
+}
+
+// The configured `experimental.goal_idle_timeout`: the last document that sets it wins, so project config overrides
+// global even when a higher-priority document sets only other experimental keys. `false` disables the watchdog, and
+// undefined falls back to WAIT_LIMIT.
+function configuredWaitLimit(entries: readonly Entry[]): Duration.Duration | false | undefined {
+  return entries.findLast(
+    (entry): entry is Document => entry.type === "document" && entry.info.experimental?.goal_idle_timeout !== undefined,
+  )?.info.experimental?.goal_idle_timeout
+}
+
+// The default reason is stable: existing diagnostics and filters match its exact text. Other limits use a compact
+// duration.
+function waitReason(limit: Duration.Duration) {
+  if (Duration.toMillis(limit) === Duration.toMillis(WAIT_LIMIT))
+    return `Nothing ran for ${Duration.toMinutes(WAIT_LIMIT)} minutes while the goal waited on background work`
+  return `Nothing ran for ${Duration.format(limit)} while the goal waited on background work`
 }
 
 function continuation(goal: State, feedback: ReadonlyArray<string | undefined>) {

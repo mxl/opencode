@@ -641,9 +641,18 @@ All experimental settings live under the `experimental` key:
     "subagent_depth": 2,
     "image_generate": { "model": "openai/gpt-image-2" },
     "location_idle_timeout": "4 hours",
+    "goal_idle_timeout": "45 minutes",
   },
 }
 ```
+
+Use `goal_idle_timeout` to choose how long an active `/goal` waits for background work between steps. The example
+above sets a 45-minute limit. Project config can override the global setting.
+
+- Omit the setting everywhere to keep the 30-minute default.
+- Set it to `false` to wait without an idle timeout.
+- If you change the limit while a goal waits, OpenCode counts from the last activity in that session or its descendants.
+  If the new deadline has passed, OpenCode pauses the goal. Changing the limit does not resume a paused goal.
 
 ### Todos
 
