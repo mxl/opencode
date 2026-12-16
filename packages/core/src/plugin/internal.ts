@@ -63,6 +63,7 @@ import { Ripgrep } from "../ripgrep.js"
 import { RipgrepBinary } from "../ripgrep/binary.js"
 import { Automation } from "../automation.js"
 import { Session } from "../session.js"
+import { SessionInbox } from "../session/inbox.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionContext } from "../session/context.js"
 import { SessionInstructions } from "../session/instructions.js"
@@ -194,6 +195,7 @@ const nodes = [
   Session.node,
   SessionCompaction.node,
   SessionContext.node,
+  SessionInbox.node,
   SessionInstructions.node,
   SessionSearch.node,
   SessionSearchBuild.node,

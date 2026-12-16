@@ -3184,6 +3184,7 @@ export type ConfigEntry =
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
           subagent_depth?: number
           location_idle_timeout?: string | false
+          goal_idle_timeout?: string | false
           machine_relays?: Array<string> | false
           policies?: Array<{
             action:
